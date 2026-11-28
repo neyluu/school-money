@@ -7,9 +7,7 @@ import org.example.backend.chat.dto.response.ChatResponse;
 import org.example.backend.chat.dto.response.ChatUserResponse;
 import org.example.backend.chat.dto.response.MessageResponse;
 import org.example.backend.core.entity.Conversation;
-import org.example.backend.core.entity.ConversationReadState;
 import org.example.backend.core.entity.Message;
-import org.example.backend.core.entity.SchoolClass;
 import org.example.backend.core.entity.User;
 import org.example.backend.core.entity.types.ConversationType;
 import org.example.backend.core.entity.types.MembershipStatus;
@@ -17,6 +15,7 @@ import org.example.backend.core.entity.types.UserRole;
 import org.example.backend.core.repository.ConversationReadStateRepository;
 import org.example.backend.core.repository.ConversationRepository;
 import org.example.backend.core.repository.MessageRepository;
+import org.example.backend.core.repository.ConversationReadStateRepository.HiddenState;
 import org.example.backend.core.repository.MessageRepository.UnreadCount;
 import org.example.backend.core.repository.SchoolClassRepository;
 import org.example.backend.core.repository.UserRepository;
@@ -59,7 +58,14 @@ public class ChatService
         List<Conversation> conversations = new ArrayList<>(getOrCreateClassConversations(classIds));
         conversations.addAll(conversationRepository.findAllPrivateForUser(userId));
 
+        Map<Integer, Integer> hiddenUpTo = conversations.isEmpty()
+                ? Map.of()
+                : readStateRepository.findHidden(conversations.stream().map(Conversation::getId).toList(), userId).stream()
+                    .collect(Collectors.toMap(HiddenState::getConversationId, HiddenState::getHiddenUpTo));
+
         return toResponses(conversations, userId).stream()
+                .filter(chat -> chat.type() == ConversationType.CLASS || chat.lastMessage() != null)
+                .filter(chat -> !isHidden(chat, hiddenUpTo.get(chat.id())))
                 .sorted(Comparator.comparing(ChatService::lastActivity).reversed())
                 .toList();
     }
@@ -91,6 +97,11 @@ public class ChatService
         User target = userRepository.findById(targetUserId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "User with id " + targetUserId + " not found"));
 
+        if(target.getIsBlocked())
+        {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "This user is blocked");
+        }
+
         Integer userAId = Math.min(user.id(), target.getId());
         Integer userBId = Math.max(user.id(), target.getId());
 
@@ -102,11 +113,12 @@ public class ChatService
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can only start a chat with members of your classes");
             }
 
-            conversation = new Conversation();
-            conversation.setType(ConversationType.PRIVATE);
-            conversation.setUserA(userRepository.getReferenceById(userAId));
-            conversation.setUserB(userRepository.getReferenceById(userBId));
-            conversationRepository.saveAndFlush(conversation);
+            conversationRepository.createPrivateIfMissing(userAId, userBId);
+            conversation = conversationRepository.findPrivate(userAId, userBId).orElseThrow();
+        }
+        else
+        {
+            readStateRepository.setHiddenUpTo(conversation.getId(), user.id(), null);
         }
 
         return toResponses(List.of(findAccessibleConversation(conversation.getId(), user.id())), user.id()).getFirst();
@@ -147,6 +159,12 @@ public class ChatService
     public MessageResponse sendMessage(Integer chatId, MessageCreateRequest request, Integer userId)
     {
         Conversation conversation = findAccessibleConversation(chatId, userId);
+        requireCanSend(conversation, userId);
+
+        if(!canSend(conversation, userId))
+        {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "You can no longer message this user");
+        }
 
         Message message = new Message();
         message.setConversation(conversation);
@@ -156,6 +174,19 @@ public class ChatService
         updateReadState(conversation, userId, message.getId());
 
         return MessageResponse.from(message);
+    }
+
+    @Transactional
+    public void hide(Integer chatId, Integer userId)
+    {
+        Conversation conversation = findAccessibleConversation(chatId, userId);
+
+        Integer lastMessageId = messageRepository.findLastMessageId(chatId);
+        readStateRepository.setHiddenUpTo(conversation.getId(), userId, lastMessageId == null ? 0 : lastMessageId);
+        if(lastMessageId != null)
+        {
+            updateReadState(conversation, userId, lastMessageId);
+        }
     }
 
     @Transactional
@@ -184,9 +215,7 @@ public class ChatService
             List<User> classmates = classIds.isEmpty()
                     ? List.of()
                     : conversationRepository.findContacts(user.id(), classIds, MembershipStatus.ACCEPTED);
-            List<User> admins = conversationRepository.isClassOwner(user.id())
-                    ? userRepository.findAllByRoleAndIsBlocked(UserRole.ADMIN, false)
-                    : List.of();
+            List<User> admins = userRepository.findAllByRoleAndIsBlocked(UserRole.ADMIN, false);
 
             contacts = Stream.concat(classmates.stream(), admins.stream());
         }
@@ -202,15 +231,36 @@ public class ChatService
 
     private boolean canStartPrivateChat(AuthenticatedUser user, User target)
     {
-        if(user.role() == UserRole.ADMIN)
+        if(target.getIsBlocked())
+        {
+            return false;
+        }
+        if(user.role() == UserRole.ADMIN || target.getRole() == UserRole.ADMIN)
         {
             return true;
         }
-        if(target.getRole() == UserRole.ADMIN)
-        {
-            return conversationRepository.isClassOwner(user.id());
-        }
         return conversationRepository.shareClass(user.id(), target.getId(), MembershipStatus.ACCEPTED);
+    }
+
+    private void requireCanSend(Conversation conversation, Integer userId)
+    {
+        if(conversation.getType() == ConversationType.CLASS)
+        {
+            if(conversation.getSchoolClass().getIsBlocked())
+            {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Class is blocked");
+            }
+            return;
+        }
+
+        User recipient = conversation.getUserA().getId().equals(userId)
+                ? conversation.getUserB()
+                : conversation.getUserA();
+
+        if(recipient.getIsBlocked())
+        {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Recipient is blocked");
+        }
     }
 
     private Conversation findAccessibleConversation(Integer chatId, Integer userId)
@@ -237,22 +287,19 @@ public class ChatService
             return List.of();
         }
 
-        List<Conversation> conversations = new ArrayList<>(conversationRepository.findAllByClassIds(classIds));
+        List<Conversation> conversations = conversationRepository.findAllByClassIds(classIds);
         Set<Integer> existing = conversations.stream()
                 .map(conversation -> conversation.getSchoolClass().getId())
                 .collect(Collectors.toSet());
 
-        List<Integer> missing = classIds.stream().filter(id -> !existing.contains(id)).toList();
-        for(SchoolClass schoolClass : schoolClassRepository.findAllById(missing))
+        List<Integer> missing = classIds.stream().filter(id -> !existing.contains(id)).sorted().toList();
+        if(missing.isEmpty())
         {
-            Conversation conversation = new Conversation();
-            conversation.setType(ConversationType.CLASS);
-            conversation.setSchoolClass(schoolClass);
-            conversations.add(conversationRepository.save(conversation));
+            return conversations;
         }
-        conversationRepository.flush();
 
-        return conversations;
+        missing.forEach(conversationRepository::createClassIfMissing);
+        return conversationRepository.findAllByClassIds(classIds);
     }
 
     private List<ChatResponse> toResponses(Collection<Conversation> conversations, Integer userId)
@@ -273,31 +320,51 @@ public class ChatService
                     conversation,
                     userId,
                     lastMessages.get(conversation.getId()),
-                    unreadCounts.getOrDefault(conversation.getId(), 0L)
+                    unreadCounts.getOrDefault(conversation.getId(), 0L),
+                    canSend(conversation, userId)
                 ))
                 .toList();
     }
 
+    private boolean canSend(Conversation conversation, Integer userId)
+    {
+        if(conversation.getType() == ConversationType.CLASS)
+        {
+            return true;
+        }
+
+        boolean isUserA = conversation.getUserA().getId().equals(userId);
+        User sender = isUserA ? conversation.getUserA() : conversation.getUserB();
+        User recipient = isUserA ? conversation.getUserB() : conversation.getUserA();
+
+        if(sender.getIsBlocked() || recipient.getIsBlocked())
+        {
+            return false;
+        }
+        if(sender.getRole() == UserRole.ADMIN || recipient.getRole() == UserRole.ADMIN)
+        {
+            return true;
+        }
+        return conversationRepository.shareClass(sender.getId(), recipient.getId(), MembershipStatus.ACCEPTED);
+    }
+
     private void updateReadState(Conversation conversation, Integer userId, Integer messageId)
     {
-        ConversationReadState state = readStateRepository.findByConversationIdAndUserId(conversation.getId(), userId)
-                .orElseGet(() -> {
-                    ConversationReadState created = new ConversationReadState();
-                    created.setConversation(conversation);
-                    created.setUser(userRepository.getReferenceById(userId));
-                    return created;
-                });
-
-        if(state.getLastReadMessageId() == null || state.getLastReadMessageId() < messageId)
-        {
-            state.setLastReadMessageId(messageId);
-            readStateRepository.save(state);
-        }
+        readStateRepository.markReadUpTo(conversation.getId(), userId, messageId);
     }
 
     private List<Integer> findClassIds(Integer userId)
     {
         return conversationRepository.findClassIdsForMember(userId, MembershipStatus.ACCEPTED);
+    }
+
+    private static boolean isHidden(ChatResponse chat, Integer hiddenUpTo)
+    {
+        if(hiddenUpTo == null)
+        {
+            return false;
+        }
+        return chat.lastMessage() == null || chat.lastMessage().id() <= hiddenUpTo;
     }
 
     private static Instant lastActivity(ChatResponse chat)

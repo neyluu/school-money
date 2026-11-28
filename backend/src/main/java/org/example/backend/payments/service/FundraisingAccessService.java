@@ -57,9 +57,20 @@ public class FundraisingAccessService
 
     public void requireNotBlocked(Fundraising fundraising)
     {
-        if(fundraising.getIsBlocked() || fundraising.getSchoolClass().getIsBlocked())
+        if(fundraising.isEffectivelyBlocked())
         {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Fundraising is blocked");
+        }
+    }
+
+    public void requireBlocked(Fundraising fundraising)
+    {
+        if(!fundraising.isEffectivelyBlocked())
+        {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "Fundraising is not blocked, only blocked fundraisings can be refunded by an administrator"
+            );
         }
     }
 
