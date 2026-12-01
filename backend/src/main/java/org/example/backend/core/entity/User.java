@@ -59,5 +59,10 @@ public class User {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    public static final String DELETED_EMAIL_DOMAIN = "@deleted.invalid";
 
+    public boolean isDeleted()
+    {
+        return email != null && email.endsWith(DELETED_EMAIL_DOMAIN);
+    }
 }

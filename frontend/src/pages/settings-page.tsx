@@ -27,12 +27,16 @@ function SettingsPage() {
       <div className="flex flex-col gap-6">
         <PageHeader
           title="Ustawienia konta"
-          description="Zmień swoje dane, adres e-mail i hasło."
+          description={
+            isAdmin
+              ? "Zmień swoje dane i hasło. Adres e-mail administratora jest ustawiony w konfiguracji aplikacji."
+              : "Zmień swoje dane, adres e-mail i hasło."
+          }
         />
         {user != null ? (
           <>
             <ProfileForm key={user.id} user={user} />
-            <EmailForm user={user} />
+            {isAdmin ? null : <EmailForm user={user} />}
             <PasswordForm />
             {isAdmin ? null : <DeleteAccountSection />}
           </>
