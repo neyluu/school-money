@@ -56,6 +56,11 @@ public class AccountService
         User user = findUser(userId);
         requirePassword(user, request.currentPassword());
 
+        if(user.getRole() == UserRole.ADMIN)
+        {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator email is set in the application configuration");
+        }
+
         String email = AuthService.normalizeEmail(request.email());
         if(!email.equals(user.getEmail()))
         {
@@ -106,7 +111,7 @@ public class AccountService
             childrenService.remove(child.getId(), userId);
         }
 
-        user.setEmail("deleted-" + userId + "@deleted.invalid");
+        user.setEmail("deleted-" + userId + User.DELETED_EMAIL_DOMAIN);
         user.setFirstName("Usunięte");
         user.setLastName("konto");
         user.setPasswordHash(passwordEncoder.encode(UUID.randomUUID().toString()));

@@ -5,6 +5,7 @@ export type ChatUser = {
   firstName: string;
   lastName: string;
   deleted: boolean;
+  blocked: boolean;
 };
 
 export type ChatMessage = {

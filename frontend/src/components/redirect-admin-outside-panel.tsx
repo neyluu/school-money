@@ -7,7 +7,11 @@ import {
 } from "@/lib/current-user";
 
 const ADMIN_HOME = "/dashboard/admin";
-const ALLOWED_FOR_ADMIN = ["/dashboard/chat", ADMIN_HOME];
+const ALLOWED_FOR_ADMIN = [
+  "/dashboard/chat",
+  "/dashboard/settings",
+  ADMIN_HOME,
+];
 
 function isAllowedForAdmin(pathname: string): boolean {
   return ALLOWED_FOR_ADMIN.some(
