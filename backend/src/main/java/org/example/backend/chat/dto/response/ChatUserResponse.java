@@ -6,10 +6,18 @@ public record ChatUserResponse(
     Integer id,
     String firstName,
     String lastName,
-    boolean deleted
+    boolean deleted,
+    boolean blocked
 ) {
     public static ChatUserResponse from(User user)
     {
-        return new ChatUserResponse(user.getId(), user.getFirstName(), user.getLastName(), user.getIsBlocked());
+        boolean deleted = user.isDeleted();
+        return new ChatUserResponse(
+            user.getId(),
+            user.getFirstName(),
+            user.getLastName(),
+            deleted,
+            !deleted && user.getIsBlocked()
+        );
     }
 }
